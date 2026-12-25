@@ -34,6 +34,7 @@ android {
 
     defaultConfig {
         applicationId "com.upm.healthywear"
+        manifestPlaceholders.healthywearAppLabel = "HealthyWear"
         minSdkVersion 24
         targetSdkVersion 36
         versionCode flutterVersionCode.toInteger()
@@ -69,7 +70,12 @@ android {
             ndk { debugSymbolLevel "SYMBOL_TABLE" }
         }
         debug {
-            // keep defaults
+            // Explicit opt-in; keeps the Play Store installation and its data intact.
+            if (project.findProperty("healthywearDiagnostic") == "true") {
+                applicationIdSuffix ".diagnostic"
+                versionNameSuffix "-diagnostic"
+                manifestPlaceholders.healthywearAppLabel = "HealthyWear Test"
+            }
         }
     }
 

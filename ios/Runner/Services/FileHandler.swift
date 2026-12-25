@@ -23,7 +23,7 @@ class FileHandler {
         self.appVersion = appVer
     }
 
-    func saveDataToFile(dataType: String, dataBuffer: [String], latitude: Double, longitude: Double,completion: @escaping (Bool) -> Void) {
+    func saveDataToFile(dataType: String, dataBuffer: [String], latitude: Double, longitude: Double, qualityWarnings: [String] = [], failedTrials: Int = 0, failedCalibrations: Int = 0, calibrationMetadata: [String: Any] = [:], completion: @escaping (Bool) -> Void) {
 
         let fileName = "\(dataType)_\(Int(Date().timeIntervalSince1970 * 1000)).txt"
         let fileURL = getDocumentsDirectory().appendingPathComponent(fileName)
@@ -43,6 +43,15 @@ class FileHandler {
                 ("AppVersion", appVersion ?? "")
             ]
 
+            if dataType == "S" && !qualityWarnings.isEmpty {
+                metadata.append(("SensoriaQuality", (failedTrials >= 3 || failedCalibrations >= 3) ? "not_validated" : "offset_warning"))
+                metadata.append(("SensoriaFailedTrials", String(failedTrials)))
+                metadata.append(("SensoriaFailedCalibrations", String(failedCalibrations)))
+                metadata.append(("SensoriaQualityWarnings", qualityWarnings))
+            }
+            if dataType == "S" {
+                metadata.append(contentsOf: calibrationMetadata.sorted { $0.key < $1.key }.map { ($0.key, $0.value) })
+            }
             updateMetadataWithDeviceInfo(dataType: dataType, metadata: &metadata)
 
             let jsonData = try encodeToJson(metadata: metadata) + "\n"

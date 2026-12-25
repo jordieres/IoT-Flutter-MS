@@ -24,7 +24,7 @@ class LocationDataManager: NSObject, CLLocationManagerDelegate {
     }
 
 
-       func fetchLocationAndSaveData(dataType: String, dataBuffer: [String],completion: @escaping (Bool) -> Void) {
+       func fetchLocationAndSaveData(dataType: String, dataBuffer: [String], qualityWarnings: [String] = [], failedTrials: Int = 0, failedCalibrations: Int = 0, calibrationMetadata: [String: Any] = [:], completion: @escaping (Bool) -> Void) {
            let coordinates = lastKnownLocation?.coordinate
            // Sensoria samples remain usable if a location fix is unavailable.
            if coordinates == nil && dataType != "S" {
@@ -34,6 +34,7 @@ class LocationDataManager: NSObject, CLLocationManagerDelegate {
            FileHandler.shared.saveDataToFile(dataType: dataType, dataBuffer: dataBuffer,
                                              latitude: coordinates?.latitude ?? 0,
                                              longitude: coordinates?.longitude ?? 0,
+                                             qualityWarnings: qualityWarnings, failedTrials: failedTrials, failedCalibrations: failedCalibrations, calibrationMetadata: calibrationMetadata,
                                              completion: completion)
        }
 

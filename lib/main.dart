@@ -64,7 +64,6 @@ void main() async {
 
   runApp(SplashApp(initialLocale: initialLocale));
 
-  initializeBackgroundTask(); //Backgroundhandling processes
 
   //to send the app version for the metadata
   PackageInfo packageInfo = await PackageInfo.fromPlatform();
@@ -86,7 +85,11 @@ void main() async {
   SensoriaApi.setConnectionStatusListener(statusChecker.onConnectionStatusUpdate);
   /////////////
 
-  Uploader.startMonitoringAndUploading();
+  // Diagnostic recordings remain on the device; never upload test data.
+  if (!await Uploader.isDiagnosticBuild()) {
+    initializeBackgroundTask();
+    Uploader.startMonitoringAndUploading();
+  }
 }
 
 class SplashApp extends StatefulWidget {
@@ -881,12 +884,12 @@ class _MyAppState extends State<MyApp> {
     );
   }
 
-  Future<void> _setSensoriaRecording(bool enabled) async {
+  Future<void> _setSensoriaRecording(bool enabled, {SensoriaTrialDecision decision = const SensoriaTrialDecision()}) async {
     if (_changingRecording) return;
     setState(() => _changingRecording = true);
     final startedAt = DateTime.now();
     try {
-      final success = await SensoriaApi.setRecording(enabled);
+      final success = await SensoriaApi.setRecording(enabled, failedTrials: decision.failedTrials, failedCalibrations: decision.failedCalibrations, qualityWarnings: decision.warnings);
       if (!success) throw StateError('No Sensoria stream available');
       SensoriaApi.isRecording = enabled && _isSensoriaConnected();
       SensoriaApi.recordingStartedAt = SensoriaApi.isRecording ? startedAt : null;
@@ -906,8 +909,8 @@ class _MyAppState extends State<MyApp> {
 
     _openingTrial = true;
     try {
-      final ready = await navigator.push<bool>(
-        MaterialPageRoute<bool>(
+      final ready = await navigator.push<SensoriaTrialDecision>(
+        MaterialPageRoute<SensoriaTrialDecision>(
           builder: (_) => SensoriaSetupScreen(
             locale: _locale,
             connectedSlots: () => {
@@ -917,8 +920,8 @@ class _MyAppState extends State<MyApp> {
           ),
         ),
       );
-      if (!mounted || ready != true || !_isSensoriaConnected()) return;
-      await _setSensoriaRecording(true);
+      if (!mounted || ready == null || !_isSensoriaConnected()) return;
+      await _setSensoriaRecording(true, decision: ready);
     } finally {
       _openingTrial = false;
     }
@@ -1005,6 +1008,7 @@ class _MyAppState extends State<MyApp> {
   //////////////// Function to send the test information to the endpoint.
   Future<void> _sendTestInfoToEndpoint(
       String testType, DateTime startTime, DateTime endTime) async {
+    if (await Uploader.isDiagnosticBuild()) return;
     ///// mapping from full name → short code
     const testNameMap = {
       'Timed Up & Go Test': 'TUG',

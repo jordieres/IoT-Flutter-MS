@@ -71,6 +71,21 @@ void main() {
       () {
     expect(SensoriaApi.evaluateOffsets([-12150, -5300, 5200], 4),
         SensoriaCalibrationStatus.suspect);
+    // C9B2's documented high offset is within the approved review tolerance.
+    for (final offset in [4000, 4385, 4499, -4499]) {
+      expect(SensoriaApi.evaluateOffsets([0, offset, 0], 4),
+          SensoriaCalibrationStatus.available);
+    }
+    for (final offset in [4500, -4500, 4501, -4501]) {
+      expect(SensoriaApi.evaluateOffsets([0, 0, offset], 4),
+          SensoriaCalibrationStatus.suspect);
+    }
+    for (final range in [8, 12, 16]) {
+      expect(SensoriaApi.evaluateOffsets([range * 1000 - 1, 0, 0], range),
+          SensoriaCalibrationStatus.available);
+      expect(SensoriaApi.evaluateOffsets([0, -range * 1000, 0], range),
+          SensoriaCalibrationStatus.suspect);
+    }
     expect(SensoriaApi.evaluateOffsets([100, -80, 250], 4),
         SensoriaCalibrationStatus.available);
     expect(SensoriaApi.evaluateOffsets(null, 4),
@@ -106,7 +121,8 @@ void main() {
       ),
     ));
     expect(find.text('Start'), findsNothing);
-    expect(captures, isEmpty, reason: 'Opening instructions must leave the socks idle');
+    expect(captures, isEmpty,
+        reason: 'Opening instructions must leave the socks idle');
     await tester.ensureVisible(find.text('Go'));
     await tester.tap(find.text('Go'));
     await tester.pump();
@@ -141,15 +157,27 @@ void main() {
     ('pressure changes but sock stays still', true, true, 'Repeat trial'),
     ('sensor issue takes priority', false, false, 'Repeat trial'),
     ('missing magnetic readings', true, false, 'Calibration'),
+    ('C9B2 tolerated offset', true, true, 'Start'),
     ('stored left offset outside range', true, true, 'Calibration'),
+    ('calibration failure override', true, true, 'Calibration'),
+    ('offset warning with healthy retrial', true, true, 'Calibration'),
+    ('offset warning with clipped retrial', true, true, 'Calibration'),
+    ('offset warning with no fresh data', true, true, 'Calibration'),
   ]) {
     testWidgets(label, (tester) async {
-      if (label == 'stored left offset outside range') {
+      if (label == 'C9B2 tolerated offset' ||
+          label == 'stored left offset outside range' ||
+          label == 'calibration failure override' ||
+          label.startsWith('offset warning')) {
         SensoriaApi.handleConnectionUpdate({
           'status': 'connected',
           'coreIndex': 2,
           'magnetometerGauss': 4,
-          'magneticOffsets': [-12150, -5300, 5200],
+          'magneticOffsets': [
+            -1471,
+            label == 'C9B2 tolerated offset' ? 4385 : 4600,
+            -1007
+          ],
         });
         addTearDown(() => SensoriaApi.handleConnectionUpdate({
               'status': 'disconnected',
@@ -218,6 +246,7 @@ void main() {
         }
         if (call.method == 'setTrialCapture') {
           captureRequests.add(call.arguments['enabled'] as bool);
+          if (call.arguments['enabled'] == true) sent = false;
           return null;
         }
         if (call.method == 'calibrateMagnetometer') {
@@ -226,6 +255,10 @@ void main() {
             return calibratedSlots.length == 2 ? 'retry' : 'success';
           }
           expect(call.arguments['coreIndex'], 2);
+          if (label == 'calibration failure override') return 'commandFailed';
+          if (label.startsWith('offset warning')) {
+            return 'successWithOffsetWarning';
+          }
           calibrationAttempts++;
           return switch (calibrationAttempts) {
             1 => 'commandFailed',
@@ -235,7 +268,16 @@ void main() {
         }
         if (sent) return [];
         sent = true;
-        final field = magnetic ? '0.4' : '0';
+        if (label == 'offset warning with no fresh data' &&
+            captureRequests.length > 2) {
+          return [];
+        }
+        final field = label == 'offset warning with clipped retrial' &&
+                captureRequests.length > 2
+            ? '4.78'
+            : magnetic
+                ? '0.4'
+                : '0';
         return [
           for (final slot in [1, 2])
             for (var tick = 0; tick < 40; tick++)
@@ -246,16 +288,36 @@ void main() {
                 accelRange,
                 4,
                 packetPeriod,
-                '${pressureReading(slot, tick)},500,500,${accelerationReading(tick)},0,1,$field,0,0,0,0,0,0',
+                '${captureRequests.length > 2 ? 500 : pressureReading(slot, tick)},500,500,${captureRequests.length > 2 ? 0 : accelerationReading(tick)},0,1,$field,0,0,0,0,0,0',
               ],
         ];
       });
-      await tester.pumpWidget(MaterialApp(
-        home: SensoriaSetupScreen(
-          locale: const Locale('en'),
-          connectedSlots: () => {1, 2},
-        ),
-      ));
+      SensoriaTrialDecision? acceptedDecision;
+      final screen = SensoriaSetupScreen(
+        locale: const Locale('en'),
+        connectedSlots: () => {1, 2},
+      );
+      if (label == 'offset warning with healthy retrial' ||
+          label == 'calibration failure override') {
+        await tester.pumpWidget(MaterialApp(
+          home: Builder(
+              builder: (context) => Scaffold(
+                    body: TextButton(
+                      onPressed: () async {
+                        acceptedDecision = await Navigator.of(context)
+                            .push<SensoriaTrialDecision>(
+                                MaterialPageRoute(builder: (_) => screen));
+                      },
+                      child: const Text('Open trial'),
+                    ),
+                  )),
+        ));
+        await tester.tap(find.text('Open trial'));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+      } else {
+        await tester.pumpWidget(MaterialApp(home: screen));
+      }
       await tester.ensureVisible(find.text('Go'));
       await tester.tap(find.text('Go'));
       await tester.pump();
@@ -270,8 +332,12 @@ void main() {
       await tester.pump();
       await tester.scrollUntilVisible(find.text(expected), 120);
       expect(find.text(expected), findsOneWidget);
+      if (label == 'C9B2 tolerated offset') {
+        expect(find.byIcon(Icons.priority_high_rounded), findsNothing);
+      }
       expect(captureRequests, [true, false],
-          reason: 'Trial completion must pause Bluetooth before showing the result');
+          reason:
+              'Trial completion must pause Bluetooth before showing the result');
       if (label == 'missing magnetic readings') {
         Future<void> tapAction(String text) async {
           final action = find.text(text);
@@ -298,8 +364,90 @@ void main() {
         await tapAction('Retry calibration');
         expect(find.text('Calibration successful'), findsOneWidget);
         expect(find.text('Right sock'), findsOneWidget);
-        expect(find.text('Start test'), findsOneWidget);
+        expect(find.text('Start'), findsOneWidget);
         expect(calibratedSlots, [2, 1, 1]);
+      }
+      if (label.startsWith('offset warning')) {
+        Future<void> tapAction(String label) async {
+          final action = find.text(label);
+          await tester.scrollUntilVisible(action, 120);
+          await tester.ensureVisible(action);
+          await tester.pump();
+          await tester.tap(action);
+          await tester.pump();
+        }
+
+        await tapAction('Calibration');
+        await tapAction('Start calibration');
+        expect(find.text('Calibration successful'), findsOneWidget);
+        expect(find.byIcon(Icons.check_rounded), findsOneWidget);
+        expect(find.byIcon(Icons.priority_high_rounded), findsOneWidget);
+        expect(SensoriaApi.firmwareCalibrated(2), isTrue);
+        expect(find.text('Start'), findsOneWidget);
+        await tapAction('Start');
+        expect(find.text('Calibration successful'), findsOneWidget,
+            reason: 'The signal check stays on the calibration screen');
+        expect(find.text('Checking sensors'), findsNothing);
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await tester.pump();
+        expect(captureRequests, [true, false, true, false]);
+        if (label == 'offset warning with clipped retrial') {
+          expect(find.text('Start'), findsNothing);
+          expect(find.text('Calibration'), findsOneWidget);
+        } else if (label == 'offset warning with no fresh data') {
+          expect(find.text('Start'), findsNothing);
+          expect(find.text('Check again'), findsOneWidget);
+        } else {
+          await tester.pumpAndSettle();
+          expect(find.text('Open trial'), findsOneWidget);
+          expect(acceptedDecision?.failedTrials, 0);
+          expect(
+              acceptedDecision?.warnings, ['slot2:magnetic_offsets_suspect']);
+        }
+        SensoriaApi.handleConnectionUpdate(
+            {'status': 'disconnected', 'coreIndex': 2});
+        expect(SensoriaApi.firmwareCalibrated(2), isFalse);
+      }
+      if (label == 'calibration failure override') {
+        Future<void> tapAction(String label) async {
+          final action = find.text(label);
+          await tester.scrollUntilVisible(action, 120);
+          await tester.ensureVisible(action);
+          await tester.pump();
+          await tester.tap(action);
+          await tester.pump();
+        }
+
+        await tapAction('Calibration');
+        for (var attempt = 1; attempt <= 3; attempt++) {
+          await tapAction(
+              attempt == 1 ? 'Start calibration' : 'Retry calibration');
+          expect(
+              find.text('Calibration attempts: $attempt / 3'), findsOneWidget);
+          expect(find.text('Continue anyway'),
+              attempt == 3 ? findsOneWidget : findsNothing);
+        }
+        await tapAction('Continue anyway');
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Continue anyway')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 300));
+        await tapAction('Start');
+        for (var i = 0; i < 6; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await tester.pump();
+        await tester.pumpAndSettle();
+        expect(find.text('Open trial'), findsOneWidget);
+        expect(acceptedDecision?.failedCalibrations, 3);
+        expect(
+            acceptedDecision?.warnings, contains('slot2:calibration_failed_3'));
+        expect(acceptedDecision?.warnings,
+            isNot(contains('slot2:no_step_response')));
       }
       if (label == 'stored left offset outside range') {
         expect(find.textContaining('Left sock needs calibration.'),
@@ -311,7 +459,7 @@ void main() {
         await tester.pump();
         await tester.tap(find.text('Start calibration'));
         await tester.pump();
-        expect(find.text('The sock couldn’t start calibration. Try again.'),
+        expect(find.text('Calibration did not complete. Try again.'),
             findsOneWidget);
         expect(find.text('Try again with wider turns.'), findsNothing);
         await tester.scrollUntilVisible(find.text('Retry calibration'), 120);
@@ -347,6 +495,80 @@ void main() {
       if (!motion) {
         expect(
             find.textContaining('Right sock. Adjust the sock'), findsOneWidget);
+      }
+      await tester.pumpWidget(const SizedBox.shrink());
+    });
+  }
+
+  for (final hasSamples in [true, false]) {
+    testWidgets('override requires three failed trials and samples=$hasSamples',
+        (tester) async {
+      const channel = MethodChannel('com.example.healthywear/sensoria');
+      var sent = false;
+      SensoriaTrialDecision? decision;
+      TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+          .setMockMethodCallHandler(channel, (call) async {
+        if (call.method == 'setTrialCapture') {
+          if (call.arguments['enabled'] == true) sent = false;
+          return null;
+        }
+        expect(call.method, 'drainTrialSamples');
+        if (sent || !hasSamples) return [];
+        sent = true;
+        return [
+          for (var tick = 0; tick < 40; tick++)
+            [1, tick, 24, 8, 4, 20, '500,500,500,0,0,1,0.4,0,0,0,0,0,0']
+        ];
+      });
+      await tester.pumpWidget(MaterialApp(
+          home: Builder(
+              builder: (context) => Scaffold(
+                    body: TextButton(
+                        onPressed: () async {
+                          decision =
+                              await Navigator.push<SensoriaTrialDecision>(
+                                  context,
+                                  MaterialPageRoute(
+                                      builder: (_) => SensoriaSetupScreen(
+                                          locale: const Locale('en'),
+                                          connectedSlots: () => {1})));
+                        },
+                        child: const Text('Open trial')),
+                  ))));
+      Future<void> tapAction(String label) async {
+        final finder = find.text(label);
+        await tester.ensureVisible(finder);
+        await tester.tap(finder);
+        await tester.pump();
+      }
+
+      await tapAction('Open trial');
+      await tester.pump(const Duration(milliseconds: 400));
+      for (var attempt = 1; attempt <= 3; attempt++) {
+        await tapAction(attempt == 1 ? 'Go' : 'Repeat trial');
+        for (var i = 0; i < 21; i++) {
+          await tester.pump(const Duration(seconds: 1));
+        }
+        await tester.pump();
+        expect(find.text('Failed trials: $attempt / 3'), findsOneWidget);
+        expect(find.text('Continue anyway'),
+            attempt == 3 && hasSamples ? findsOneWidget : findsNothing);
+      }
+      if (hasSamples) {
+        await tapAction('Continue anyway');
+        await tester.pump(const Duration(milliseconds: 300));
+        await tapAction('Cancel');
+        await tester.pump(const Duration(milliseconds: 300));
+        expect(decision, isNull);
+        await tapAction('Continue anyway');
+        await tester.pump(const Duration(milliseconds: 300));
+        await tester.tap(find.descendant(
+            of: find.byType(AlertDialog),
+            matching: find.text('Continue anyway')));
+        await tester.pump();
+        await tester.pump(const Duration(milliseconds: 400));
+        expect(decision?.failedTrials, 3);
+        expect(decision?.warnings, contains('slot1:no_step_response'));
       }
       await tester.pumpWidget(const SizedBox.shrink());
     });

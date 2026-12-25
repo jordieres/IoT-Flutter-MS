@@ -408,7 +408,11 @@ public class MainActivity extends FlutterActivity {
                             break;
                         }
                         case "setRecording": {
-                            result.success(sensoriaHandler.setRecording(Boolean.TRUE.equals(call.argument("enabled"))));
+                            Integer failedTrials = call.argument("failedTrials");
+                            Integer failedCalibrations = call.argument("failedCalibrations");
+                            java.util.List<String> warnings = call.argument("qualityWarnings");
+                            result.success(sensoriaHandler.setRecording(Boolean.TRUE.equals(call.argument("enabled")),
+                                    failedTrials == null ? 0 : failedTrials, failedCalibrations == null ? 0 : failedCalibrations, warnings));
                             break;
                         }
                         case "setTrialCapture": {

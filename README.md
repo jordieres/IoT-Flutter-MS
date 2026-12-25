@@ -8,7 +8,7 @@ Sensoria socks are the current priority.
 ## Release status
 
 The latest Android version uploaded to Google Play is **3.0.1**, as reported by
-the maintainer. `pubspec.yaml` currently declares `3.0.1+30`. The current source
+the maintainer. `pubspec.yaml` currently declares `3.0.2+31` (development candidate, not released). The current source
 checkpoint contains fixes made after that upload and must not be treated as an
 exact copy of the submitted binary. iOS is being tested before App Store submission.
 See [release history](CHANGELOG.md) for changes and versioning practice.
@@ -27,13 +27,37 @@ See [release history](CHANGELOG.md) for changes and versioning practice.
    device ranges and rates, applies changes, and verifies the values. Connection
    alone does **not** start measurement streaming or recording.
 2. Press **Iniciar / Start** to open the walking instructions. The socks still wait.
-3. Press **Vamos / Go** to begin the 20-second local walking trial. Measurements
+3. Wear the socks and press **Vamos / Go** to begin the 20-second local walking
+   trial. Pressure and motion checks verify sensor response, not whether the sock
+   is actually worn; hand manipulation is suitable only for bench testing. Measurements
    are used for the trial without creating recording files or uploading trial data.
 4. Trial completion, interruption, or leaving the trial pauses measurements. A
    pressure or movement issue asks the user to adjust the sock and repeat.
-   A calibration issue opens the guided magnetometer calibration.
+   A calibration issue opens the guided magnetometer calibration. Firmware success
+   with suspect offsets is shown as a green check with an amber badge. If a
+   fresh firmware calibration succeeds and a five-second live signal check passes
+   without all-zero or clipped magnetic readings, the user may start recording
+   with the same badge; the file quality is `offset_warning`. After three
+   completed failed validation checks, a user may explicitly continue without
+   validation if all connected socks provide samples; file quality is
+   `not_validated`. Three failed calibrations of the same sock also allow an
+   explicitly confirmed skip, after which the live signal is checked before
+   starting. Calibration failures are counted separately from trial failures
+   in `SensoriaFailedCalibrations`.
+   Both warnings are recorded in the raw Sensoria header as `SensoriaQuality`,
+   `SensoriaFailedTrials`, and `SensoriaQualityWarnings` (slot and reason).
+   For the ±4 G profile, the offset warning threshold is now 4,500 milligauss
+   (absolute value, inclusive); all other profiles and actual hardware ranges
+   are unchanged. Each recording snapshots the connected socks' original
+   offsets (where available), hardware ranges and warning thresholds in
+   `RF-/LF-MagneticOffsetsMilligauss`, `RF-/LF-MagnetometerRangeGauss`, and
+   `RF-/LF-MagneticOffsetWarningMilligauss`. Offset tolerance is not a
+   guarantee of magnetic accuracy. The ingestion pipeline must preserve these
+   fields before clinical or research use.
 5. Calibration reports a result for each sock separately and returns the sock to
-   waiting. When ready, the final **Start** begins recording.
+   waiting. Put the socks back on and tap **Start**. The five-second signal
+   check runs on the calibration result screen, and recording begins automatically
+   if it passes. There is no second walking trial or extra confirmation page.
 6. Walking test selections flag the recording already in progress. **Stop** pauses
    measurements and saves the remaining recorded data. Pending recorded files may
    finish uploading afterward.
@@ -69,6 +93,20 @@ Do not put signing passwords or private keys in tracked configuration.
 fvm flutter build apk --debug
 fvm flutter build appbundle --release
 ```
+
+To test 3.0.2 alongside the Play installation, close HealthyWear after stopping
+any active recording, connect one USB-debugging-authorized Android device, and run:
+
+```sh
+bash scripts/validate_android_302.sh
+```
+
+This runs host/Flutter tests, builds the opt-in debug package, verifies its ID
+and version before installation, preserves the installed Play app, launches
+HealthyWear Test, and writes its process logs to `/tmp/healthywear-302-physical.log`.
+The diagnostic package uses separate app storage and does not upload recordings or
+submit clinical test events. Use a synthetic test participant code. Stop logging
+with Ctrl-C. Do not publish until the physical-device validation is complete.
 
 Release signing reads the local `android/keystore.properties`. Start from
 [`android/keystore.properties.example`](android/keystore.properties.example),
@@ -123,7 +161,10 @@ must remain private.
 
 The Android Sensoria archive includes a compatibility patch for disconnect and
 invalid streaming settings. Its patch source is
-`android/sdk-tools/PatchSensoriaDisconnect.java`. The MetaWear archive was rebuilt
+`android/sdk-tools/PatchSensoriaDisconnect.java`, followed by
+`android/sdk-tools/PatchSensoriaStreamingLifecycle.java`. The latter runs against
+the previous committed patched JAR; `scripts/check_sensoria_sdk_shutdown.sh`
+exercises the bounded shutdown against the current JAR. The MetaWear archive was rebuilt
 from MbientLab's 3.8.1 tag; its license is alongside the archive. The iOS Sensoria
 interface metadata targets iOS 15 for compatibility with the current toolchain.
 

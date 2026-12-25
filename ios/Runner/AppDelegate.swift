@@ -121,7 +121,26 @@ import UserNotifications
                     result(false)
                     return
                 }
-                self.centralBufferManager.setRecording(enabled)
+                let failedTrials = args["failedTrials"] as? Int ?? 0
+                let failedCalibrations = args["failedCalibrations"] as? Int ?? 0
+                let qualityWarnings = args["qualityWarnings"] as? [String] ?? []
+                if enabled && failedTrials < 3 && failedCalibrations < 3 {
+                    let suspect = self.sensoria.values.filter { $0.isReady && $0.hasSuspectMagneticOffsets }
+                    let expected = suspect.compactMap { $0.offsetWarningAfterCalibration }
+                    guard failedTrials == 0, failedCalibrations == 0, expected.count == suspect.count,
+                          Set(expected) == Set(qualityWarnings) else {
+                        result(false)
+                        return
+                    }
+                }
+                let calibrationMetadata = self.sensoria.values.reduce(into: [String: Any]()) {
+                    $0.merge($1.recordingCalibrationMetadata) { _, latest in latest }
+                }
+                guard self.centralBufferManager.setRecording(enabled, failedTrials: failedTrials, failedCalibrations: failedCalibrations,
+                        qualityWarnings: qualityWarnings, calibrationMetadata: calibrationMetadata) else {
+                    result(false)
+                    return
+                }
                 self.sensoria.values.forEach { $0.updateCapture() }
                 result(true)
             case "setTrialCapture":

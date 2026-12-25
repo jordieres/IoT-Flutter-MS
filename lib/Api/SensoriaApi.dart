@@ -13,18 +13,41 @@ class SensoriaApi {
   static const MethodChannel _platform =
       MethodChannel('com.example.healthywear/sensoria');
 
-  static Future<bool> setRecording(bool enabled) async =>
-      await _platform
-          .invokeMethod<bool>('setRecording', {'enabled': enabled}) ??
+  static Future<bool> setRecording(bool enabled,
+          {int failedTrials = 0,
+          int failedCalibrations = 0,
+          List<String> qualityWarnings = const []}) async =>
+      await _platform.invokeMethod<bool>('setRecording', {
+        'enabled': enabled,
+        'failedTrials': failedTrials,
+        'failedCalibrations': failedCalibrations,
+        'qualityWarnings': qualityWarnings,
+      }) ??
       false;
 
   static bool isRecording = false;
   static DateTime? recordingStartedAt;
 
-  static Future<String> calibrateMagnetometer(int slot) async =>
-      await _platform
-          .invokeMethod<String>('calibrateMagnetometer', {'coreIndex': slot}) ??
-      'unavailable';
+  // Firmware completion is distinct from the quality of the stored offsets.
+  // Confirmation is scoped to the current connection, never persisted.
+  static final _firmwareCalibrated = <int>{};
+  static bool firmwareCalibrated(int slot) =>
+      _firmwareCalibrated.contains(slot);
+
+  static Future<String> calibrateMagnetometer(int slot) async {
+    _firmwareCalibrated.remove(slot);
+    final result = await _platform.invokeMethod<String>(
+            'calibrateMagnetometer', {'coreIndex': slot}) ??
+        'unavailable';
+    final normalized = result == 'offsetsOutOfRange'
+        ? 'successWithOffsetWarning' // older native iOS result
+        : result;
+    if ((normalized == 'success' || normalized == 'successWithOffsetWarning') &&
+        _connectedSettings.value.containsKey(slot)) {
+      _firmwareCalibrated.add(slot);
+    }
+    return normalized;
+  }
 
   static Future<bool> hasRecordingData(int slot) async =>
       await _platform
@@ -53,14 +76,19 @@ class SensoriaApi {
   static SensoriaCalibrationStatus calibrationStatus(int slot) =>
       _calibrationStatuses[slot] ?? SensoriaCalibrationStatus.unavailable;
 
+  // Offset review tolerance only; do not change the configured measurement range.
+  // Applies to the ±4 G profile, other profiles retain their previous limit.
+  static int offsetWarningThresholdMilligauss(int range) =>
+      range == 4 ? 4500 : range * 1000;
+
   static SensoriaCalibrationStatus evaluateOffsets(
       Object? offsets, Object? range) {
     if (offsets case [int x, int y, int z]) {
       if (range is! int || range <= 0)
         return SensoriaCalibrationStatus.unavailable;
       // The vendor control-point UI reports signed offsets in milligauss.
-      // An offset outside the selected range merits review on that sock.
-      final limit = range * 1000;
+      // An offset at or beyond the review threshold merits review.
+      final limit = offsetWarningThresholdMilligauss(range);
       if (x.abs() >= limit || y.abs() >= limit || z.abs() >= limit) {
         return SensoriaCalibrationStatus.suspect;
       }
@@ -118,6 +146,7 @@ class SensoriaApi {
       );
     } else {
       _calibrationStatuses.remove(coreIndex);
+      _firmwareCalibrated.remove(coreIndex);
     }
     if (coreIndex == 1 || coreIndex == 2) {
       final connected = {..._connectedSettings.value};
@@ -188,7 +217,8 @@ class SensoriaApi {
       }
       final status = await _ble.statusStream
           .firstWhere(
-            (status) => status != BleStatus.unknown &&
+            (status) =>
+                status != BleStatus.unknown &&
                 (!Platform.isAndroid || status != BleStatus.unauthorized),
           )
           .timeout(const Duration(seconds: 6));

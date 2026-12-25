@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:math' as math;
 
+import 'package:flutter/foundation.dart' show kDebugMode;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
@@ -22,11 +23,22 @@ class SensoriaSetupScreen extends StatefulWidget {
   State<SensoriaSetupScreen> createState() => _SensoriaSetupScreenState();
 }
 
+class SensoriaTrialDecision {
+  const SensoriaTrialDecision(
+      {this.failedTrials = 0,
+      this.failedCalibrations = 0,
+      this.warnings = const []});
+  final int failedTrials;
+  final int failedCalibrations;
+  final List<String> warnings;
+}
+
 enum _TrialIssue { interrupted, disconnected, unavailable }
 
 class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
     with WidgetsBindingObserver {
   static const _seconds = 20;
+  static const _signalSeconds = 5;
   static const _interval = Duration(milliseconds: 350);
   static const _navy = Color(0xff153865);
   static const _green = Color(0xff176b47);
@@ -39,11 +51,29 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
   bool _closingCapture = false;
   bool _captureOpen = false;
   bool _finished = false;
+  int _failedTrials = 0;
+  bool _checkingAfterCalibration = false;
+  final _calibrationFailures = <int, int>{};
+  final _skippedCalibration = <int>{};
+  int get _duration => _checkingAfterCalibration ? _signalSeconds : _seconds;
+  bool _passed(_SockTrial reading) => _checkingAfterCalibration
+      ? reading.samples >= 5 &&
+          !reading.unstableConnection &&
+          !reading.accelerationClipped
+      : reading.walkPassed;
+  int get _failedCalibrationCount => _skippedCalibration.fold(
+      0, (total, slot) => total + (_calibrationFailures[slot] ?? 0));
+  bool get _hasSkipped => _skippedCalibration.isNotEmpty;
+  bool get _allSending =>
+      _trial.isNotEmpty &&
+      _trial.values.every((reading) => reading.samples > 0);
+
   bool _guidance = false;
   int _remaining = _seconds;
   final _calibrationQueue = <int>[];
   bool _calibrating = false;
   bool _sockCalibrated = false;
+  bool _offsetWarning = false;
   String? _calibrationError;
   _TrialIssue? _issue;
 
@@ -57,6 +87,103 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                   SensoriaCalibrationStatus.suspect)
             entry.key,
       };
+
+  bool get _canOverride =>
+      _finished &&
+      !_busy &&
+      _sameSocks() &&
+      _failedTrials >= 3 &&
+      _trial.isNotEmpty &&
+      _trial.values.every((reading) => reading.samples > 0) &&
+      (_blockingMagneticIssues.isNotEmpty ||
+          _trial.values.any((reading) => !_passed(reading)));
+
+  List<String> get _qualityWarnings => [
+        for (final entry in _trial.entries)
+          ...entry.value.qualityWarnings
+              .where((reason) =>
+                  !_checkingAfterCalibration || reason != 'no_step_response')
+              .map((reason) => 'slot${entry.key}:$reason'),
+        if (_checkingAfterCalibration)
+          for (final entry in _trial.entries)
+            if (entry.value.samples > 0 && entry.value.samples < 5)
+              'slot${entry.key}:insufficient_samples',
+        for (final slot in _skippedCalibration)
+          'slot$slot:calibration_failed_${_calibrationFailures[slot]}',
+        for (final slot in _magneticIssues)
+          if (SensoriaApi.calibrationStatus(slot) ==
+              SensoriaCalibrationStatus.suspect)
+            'slot$slot:magnetic_offsets_suspect',
+      ];
+
+  Future<void> _confirmOverride() async {
+    if (!_canOverride) return;
+    final confirmed = await showDialog<bool>(
+        context: context,
+        builder: (context) => AlertDialog(
+              title: Text(tr('Continue without validation?',
+                  '¿Continuar sin validación?')),
+              content: Text(tr(
+                  'The recording may be inaccurate and will be marked as not validated.',
+                  'La grabación puede ser imprecisa y se marcará como no validada.')),
+              actions: [
+                TextButton(
+                    onPressed: () => Navigator.pop(context, false),
+                    child: Text(tr('Cancel', 'Cancelar'))),
+                TextButton(
+                    onPressed: () => Navigator.pop(context, true),
+                    child: Text(
+                        tr('Continue anyway', 'Continuar de todos modos'))),
+              ],
+            ));
+    if (!mounted || confirmed != true || !_canOverride) return;
+    Navigator.pop(
+        context,
+        SensoriaTrialDecision(
+            failedTrials: _failedTrials,
+            failedCalibrations: _failedCalibrationCount,
+            warnings: _qualityWarnings));
+  }
+
+  bool get _readyToRecord =>
+      _finished &&
+      !_busy &&
+      _sameSocks() &&
+      _trial.isNotEmpty &&
+      _trial.values.every(_passed) &&
+      _blockingMagneticIssues.isEmpty;
+
+  void _startRecording() {
+    if (!_readyToRecord || ModalRoute.of(context)?.isCurrent != true) return;
+    Navigator.pop(
+        context,
+        SensoriaTrialDecision(
+          failedTrials: _hasSkipped ? _failedTrials : 0,
+          failedCalibrations: _failedCalibrationCount,
+          warnings: _hasSkipped
+              ? _qualityWarnings
+              : [
+                  for (final slot in _acceptedOffsetWarnings)
+                    'slot$slot:magnetic_offsets_suspect',
+                ],
+        ));
+  }
+
+  // A fresh successful firmware calibration plus a healthy walking trial
+  // is sufficient to proceed with a recorded offset warning, not a clean pass.
+  Set<int> get _acceptedOffsetWarnings => {
+        for (final entry in _trial.entries)
+          if (_passed(entry.value) &&
+              !entry.value.hasMagneticIssue &&
+              SensoriaApi.calibrationStatus(entry.key) ==
+                  SensoriaCalibrationStatus.suspect &&
+              SensoriaApi.firmwareCalibrated(entry.key))
+            entry.key,
+      };
+
+  Set<int> get _blockingMagneticIssues => _magneticIssues
+      .difference(_acceptedOffsetWarnings)
+      .difference(_skippedCalibration);
 
   @override
   void initState() {
@@ -93,22 +220,35 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
     }
   }
 
-  Future<void> _start() async {
+  Future<void> _start({bool postCalibration = false}) async {
     if (_busy) return;
     final slots = widget.connectedSlots().toList()
       ..sort((a, b) => b.compareTo(a));
     if (slots.isEmpty) return;
     setState(() {
+      if (!_sameSocks()) {
+        _failedTrials = 0;
+        _calibrationFailures.clear();
+        _skippedCalibration.clear();
+      }
+      _checkingAfterCalibration =
+          postCalibration && _sameSocks() && _issue != _TrialIssue.disconnected;
       _trial.clear();
       for (final slot in slots) {
         _trial[slot] = _SockTrial();
       }
       _issue = null;
       _finished = false;
-      _guidance = false;
-      _calibrationQueue.clear();
-      _calibrationError = null;
-      _remaining = _seconds;
+      // Keep the final calibration result visible during its short signal
+      // check; a successful check should not require another page or tap.
+      _guidance = _guidance && _checkingAfterCalibration;
+      if (!_guidance) {
+        _calibrationQueue.clear();
+        _calibrationError = null;
+        _offsetWarning = false;
+        _sockCalibrated = false;
+      }
+      _remaining = _duration;
       _captureOpen = true;
     });
     try {
@@ -116,7 +256,7 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
       if (!mounted || !_captureOpen) return;
       _countdown = Timer.periodic(const Duration(seconds: 1), (timer) {
         if (!mounted || !_captureOpen) return;
-        setState(() => _remaining = _seconds - timer.tick);
+        setState(() => _remaining = _duration - timer.tick);
         if (_remaining == 0) {
           timer.cancel();
           unawaited(_update());
@@ -135,6 +275,9 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
       if (_finished && !_sameSocks()) {
         setState(() {
           _issue = _TrialIssue.disconnected;
+          _failedTrials = 0;
+          _calibrationFailures.clear();
+          _skippedCalibration.clear();
           _guidance = false;
           _finished = false;
         });
@@ -217,11 +360,36 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
     });
     await _disableCapture();
     if (!mounted) return;
+    if (kDebugMode) {
+      for (final entry in _trial.entries) {
+        debugPrint('Sensoria trial slot ${entry.key}: '
+            '${entry.value.diagnosticSummary}, '
+            'offsetStatus=${SensoriaApi.calibrationStatus(entry.key).name}, '
+            'interruption=${issue?.name ?? 'none'}');
+      }
+    }
     setState(() {
       _closingCapture = false;
+      _guidance = false;
       _finished = issue == null;
       _issue = issue;
+      if (issue == _TrialIssue.disconnected) {
+        _failedTrials = 0;
+        _calibrationFailures.clear();
+        _skippedCalibration.clear();
+      }
+      if (_finished &&
+          (_blockingMagneticIssues.isNotEmpty ||
+              _trial.values.any((reading) => !_passed(reading)))) {
+        _failedTrials++;
+      }
     });
+    final lifecycle = WidgetsBinding.instance.lifecycleState;
+    if (_checkingAfterCalibration &&
+        _readyToRecord &&
+        (lifecycle == null || lifecycle == AppLifecycleState.resumed)) {
+      _startRecording();
+    }
   }
 
   String _foot(int slot) => slot == 1
@@ -245,11 +413,10 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
           ),
       };
     }
-    return _trial.entries
-        .where((entry) => !entry.value.walkPassed)
-        .map((entry) {
+    return _trial.entries.where((entry) => !_passed(entry.value)).map((entry) {
       final reading = entry.value;
-      final reason = reading.samples == 0
+      final reason = reading.samples == 0 ||
+              (_checkingAfterCalibration && reading.samples < 5)
           ? tr('No readings', 'Sin lecturas')
           : reading.unstableConnection
               ? tr('The connection was unstable', 'La conexión fue inestable')
@@ -268,10 +435,9 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
   @override
   Widget build(BuildContext context) {
     if (_guidance) return _buildGuidance();
-    final walkPassed = _finished &&
-        _trial.isNotEmpty &&
-        _trial.values.every((reading) => reading.walkPassed);
-    final calibration = walkPassed && _magneticIssues.isNotEmpty;
+    final walkPassed =
+        _finished && _trial.isNotEmpty && _trial.values.every(_passed);
+    final calibration = walkPassed && _blockingMagneticIssues.isNotEmpty;
     final ready = walkPassed && !calibration;
     final result = _issue != null || _finished;
     final title = ready
@@ -281,7 +447,9 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
             : result
                 ? tr('Let’s try again', 'Vamos a intentarlo de nuevo')
                 : _busy
-                    ? tr('Keep walking', 'Sigue caminando')
+                    ? (_checkingAfterCalibration
+                        ? tr('Checking sensors', 'Comprobando sensores')
+                        : tr('Keep walking', 'Sigue caminando'))
                     : tr('Put on your socks', 'Ponte los calcetines');
     final icon = ready
         ? Icons.check_rounded
@@ -294,7 +462,9 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
       backgroundColor: const Color(0xfff2f6fc),
       appBar: AppBar(
         backgroundColor: Colors.transparent,
-        title: Text(tr('Walking trial', 'Prueba de marcha')),
+        title: Text(_checkingAfterCalibration
+            ? tr('Sensor check', 'Comprobación de sensores')
+            : tr('Walking trial', 'Prueba de marcha')),
       ),
       body: SafeArea(
         child: LayoutBuilder(
@@ -311,7 +481,13 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                     crossAxisAlignment: CrossAxisAlignment.stretch,
                     children: [
                       if (result)
-                        Center(child: _TrialMark(icon: icon, color: color))
+                        Center(
+                            child: _TrialMark(
+                                icon: icon,
+                                color: color,
+                                warning: ready &&
+                                    (_hasSkipped ||
+                                        _acceptedOffsetWarnings.isNotEmpty)))
                       else
                         _MovementIllustration(magnetic: false),
                       const SizedBox(height: 28),
@@ -328,14 +504,17 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                                 'Pulsa Iniciar para empezar a grabar.')
                             : calibration
                                 ? tr(
-                                    '${_magneticIssues.map(_foot).join(' and ')} ${_magneticIssues.length == 1 ? 'needs' : 'need'} calibration.',
-                                    '${_magneticIssues.map(_foot).join(' y ')}: ${_magneticIssues.length == 1 ? 'necesita' : 'necesitan'} calibración.')
+                                    '${_blockingMagneticIssues.map(_foot).join(' and ')} ${_blockingMagneticIssues.length == 1 ? 'needs' : 'need'} calibration.',
+                                    '${_blockingMagneticIssues.map(_foot).join(' y ')}: ${_blockingMagneticIssues.length == 1 ? 'necesita' : 'necesitan'} calibración.')
                                 : result
                                     ? _warning()
                                     : _busy
-                                        ? tr(
-                                            'Take a few more steps at your usual pace.',
-                                            'Da unos pasos más a tu ritmo habitual.')
+                                        ? (_checkingAfterCalibration
+                                            ? tr('Please wait a moment.',
+                                                'Espera un momento.')
+                                            : tr(
+                                                'Take a few more steps at your usual pace.',
+                                                'Da unos pasos más a tu ritmo habitual.'))
                                         : tr(
                                             'Tap Go, then take a few steps at your usual pace.',
                                             'Pulsa Vamos y da unos pasos a tu ritmo habitual.'),
@@ -347,7 +526,7 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                       const SizedBox(height: 25),
                       if (_busy) ...[
                         LinearProgressIndicator(
-                          value: (_seconds - _remaining) / _seconds,
+                          value: (_duration - _remaining) / _duration,
                           minHeight: 10,
                           color: _navy,
                           backgroundColor: const Color(0xffd8e5f5),
@@ -365,9 +544,7 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                         _primary(
                             tr('Start', 'Iniciar'),
                             Icons.play_arrow_rounded,
-                            _sameSocks()
-                                ? () => Navigator.pop(context, true)
-                                : null)
+                            _readyToRecord ? _startRecording : null)
                       else if (calibration)
                         _primary(
                             tr('Calibration', 'Calibración'),
@@ -375,16 +552,22 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                             () => setState(() {
                                   _calibrationQueue
                                     ..clear()
-                                    ..addAll(_magneticIssues);
+                                    ..addAll(_blockingMagneticIssues);
                                   _guidance = true;
                                   _sockCalibrated = false;
+                                  _offsetWarning = false;
                                   _calibrationError = null;
                                 }))
                       else if (result)
                         _primary(
-                            tr('Repeat trial', 'Repetir prueba'),
+                            _checkingAfterCalibration
+                                ? tr('Check again', 'Comprobar de nuevo')
+                                : tr('Repeat trial', 'Repetir prueba'),
                             Icons.refresh_rounded,
-                            widget.connectedSlots().isEmpty ? null : _start)
+                            widget.connectedSlots().isEmpty
+                                ? null
+                                : () => _start(
+                                    postCalibration: _checkingAfterCalibration))
                       else
                         Center(
                           child: SizedBox.square(
@@ -415,6 +598,20 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                             ),
                           ),
                         ),
+                      if (_finished && !ready && _failedTrials > 0) ...[
+                        const SizedBox(height: 12),
+                        Text(
+                            tr('Failed trials: $_failedTrials / 3',
+                                'Intentos fallidos: $_failedTrials / 3'),
+                            textAlign: TextAlign.center),
+                      ],
+                      if (_canOverride) ...[
+                        const SizedBox(height: 12),
+                        OutlinedButton(
+                            onPressed: _confirmOverride,
+                            child: Text(tr('Continue anyway',
+                                'Continuar de todos modos'))),
+                      ],
                     ],
                   ),
                 ),
@@ -463,6 +660,7 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
     setState(() {
       _calibrating = true;
       _calibrationError = null;
+      _offsetWarning = false;
     });
     String result;
     try {
@@ -474,9 +672,17 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
     if (!mounted) return;
     setState(() {
       _calibrating = false;
-      if (result == 'success') {
+      if ((result == 'success' || result == 'successWithOffsetWarning') &&
+          widget.connectedSlots().contains(slot)) {
+        _calibrationFailures.remove(slot);
+        _skippedCalibration.remove(slot);
         _sockCalibrated = true;
+        _offsetWarning = result == 'successWithOffsetWarning';
       } else {
+        if (widget.connectedSlots().contains(slot)) {
+          _calibrationFailures.update(slot, (count) => count + 1,
+              ifAbsent: () => 1);
+        }
         _calibrationError = !widget.connectedSlots().contains(slot)
             ? tr('Reconnect this sock and try again.',
                 'Vuelve a conectar este calcetín e inténtalo de nuevo.')
@@ -484,11 +690,8 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                 'retry' => tr('Try again with wider turns.',
                     'Inténtalo de nuevo con giros más amplios.'),
                 'commandFailed' => tr(
-                    'The sock couldn’t start calibration. Try again.',
-                    'El calcetín no pudo iniciar la calibración. Inténtalo de nuevo.'),
-                'offsetsOutOfRange' => tr(
-                    'Calibration is still out of range. Try again.',
-                    'La calibración sigue fuera de rango. Inténtalo de nuevo.'),
+                    'Calibration did not complete. Try again.',
+                    'No se completó la calibración. Inténtalo de nuevo.'),
                 _ => tr('We couldn’t confirm calibration. Try again.',
                     'No pudimos confirmar la calibración. Inténtalo de nuevo.'),
               };
@@ -496,33 +699,65 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
     });
   }
 
+  Future<void> _skipCalibration(int slot) async {
+    if ((_calibrationFailures[slot] ?? 0) < 3 ||
+        !_sameSocks() ||
+        !_allSending) {
+      return;
+    }
+    final confirmed = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: Text(
+            tr('Continue without calibration?', '¿Continuar sin calibrar?')),
+        content: Text(tr('The recording will be marked as not validated.',
+            'La grabación se marcará como no validada.')),
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context, false),
+              child: Text(tr('Cancel', 'Cancelar'))),
+          TextButton(
+              onPressed: () => Navigator.pop(context, true),
+              child: Text(tr('Continue anyway', 'Continuar de todos modos'))),
+        ],
+      ),
+    );
+    if (!mounted || confirmed != true || !_sameSocks() || !_allSending) return;
+    setState(() {
+      _skippedCalibration.add(slot);
+      _calibrationError = null;
+    });
+  }
+
   Widget _buildGuidance() {
     final failed = _calibrationError != null;
-    final title = _sockCalibrated
-        ? tr('Calibration successful', 'Calibración completada')
-        : _calibrating
-            ? tr('Keep moving the sock', 'Sigue moviendo el calcetín')
-            : failed
-                ? tr('Calibration failed', 'No se pudo calibrar')
-                : tr('Sock calibration', 'Calibración del calcetín');
     final slot = _calibrationQueue.isEmpty ? null : _calibrationQueue.first;
+    final skipped = _skippedCalibration.contains(slot);
+    final calibrationDone = _sockCalibrated || skipped;
+    final title = skipped
+        ? tr('Continue with warning', 'Continuar con aviso')
+        : _sockCalibrated
+            ? tr('Calibration successful', 'Calibración completada')
+            : _calibrating
+                ? tr('Keep moving the sock', 'Sigue moviendo el calcetín')
+                : failed
+                    ? tr('Calibration failed', 'No se pudo calibrar')
+                    : tr('Sock calibration', 'Calibración del calcetín');
     final canStart = slot != null && widget.connectedSlots().contains(slot);
     final hasNextSock = _calibrationQueue.length > 1;
     return PopScope(
-      canPop: !_calibrating,
+      canPop: !_calibrating && !_busy,
       child: Scaffold(
         backgroundColor: const Color(0xfff2f6fc),
         appBar: AppBar(
           backgroundColor: Colors.transparent,
-          leading: _calibrating
+          leading: (_calibrating || _busy)
               ? const SizedBox.shrink()
               : BackButton(
                   onPressed: () {
-                    if (widget.calibrationSlot != null) {
-                      Navigator.pop(context);
-                    } else {
-                      setState(() => _guidance = false);
-                    }
+                    // Leaving calibration must not reuse stale pre-calibration
+                    // readings as a fresh validation of the sensor.
+                    Navigator.pop(context);
                   },
                 ),
           title: Text(tr('Calibration', 'Calibración')),
@@ -532,9 +767,12 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
             padding: const EdgeInsets.all(22),
             children: [
               const SizedBox(height: 18),
-              if (_sockCalibrated)
-                const Center(
-                    child: _TrialMark(icon: Icons.check_rounded, color: _green))
+              if (calibrationDone)
+                Center(
+                    child: _TrialMark(
+                        icon: Icons.check_rounded,
+                        color: _green,
+                        warning: _offsetWarning || skipped))
               else if (failed)
                 const Center(
                     child: _TrialMark(icon: Icons.close_rounded, color: _red))
@@ -558,32 +796,38 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                       fontWeight: FontWeight.w700,
                     )),
               const SizedBox(height: 14),
-              if (_sockCalibrated && hasNextSock)
+              if (calibrationDone && hasNextSock)
                 _primary(
                   tr('Next sock', 'Siguiente calcetín'),
                   Icons.arrow_forward_rounded,
                   () => setState(() {
                     _calibrationQueue.removeAt(0);
                     _sockCalibrated = false;
+                    _offsetWarning = false;
                   }),
                 )
-              else if (_sockCalibrated) ...[
+              else if (calibrationDone) ...[
                 Text(
                     tr('Put your socks back on.',
                         'Vuelve a ponerte los calcetines.'),
                     textAlign: TextAlign.center,
                     style: const TextStyle(color: _navy, fontSize: 21)),
                 const SizedBox(height: 24),
-                _primary(
-                    widget.calibrationSlot != null
-                        ? tr('Done', 'Listo')
-                        : tr('Start test', 'Iniciar prueba'),
-                    widget.calibrationSlot != null
-                        ? Icons.check
-                        : Icons.play_arrow_rounded,
-                    widget.calibrationSlot != null || _sameSocks()
-                        ? () => Navigator.pop(context, true)
-                        : null),
+                if (_busy)
+                  const LinearProgressIndicator()
+                else
+                  _primary(
+                      widget.calibrationSlot != null
+                          ? tr('Done', 'Listo')
+                          : tr('Start', 'Iniciar'),
+                      widget.calibrationSlot != null
+                          ? Icons.check
+                          : Icons.play_arrow_rounded,
+                      widget.calibrationSlot != null
+                          ? () => Navigator.pop(context, true)
+                          : _sameSocks()
+                              ? () => _start(postCalibration: true)
+                              : null),
               ] else if (_calibrating) ...[
                 Text(
                     tr('Make wide figure eights. Tilt and flip the sock as you go.',
@@ -597,6 +841,23 @@ class _SensoriaSetupScreenState extends State<SensoriaSetupScreen>
                 const SizedBox(height: 24),
                 _primary(tr('Retry calibration', 'Reintentar calibración'),
                     Icons.refresh_rounded, canStart ? _startCalibration : null),
+                if (slot != null) ...[
+                  const SizedBox(height: 12),
+                  Text(
+                      tr('Calibration attempts: ${_calibrationFailures[slot] ?? 0} / 3',
+                          'Intentos de calibración: ${_calibrationFailures[slot] ?? 0} / 3'),
+                      textAlign: TextAlign.center),
+                  if ((_calibrationFailures[slot] ?? 0) >= 3 && canStart)
+                    if (widget.calibrationSlot != null)
+                      TextButton(
+                          onPressed: () => Navigator.pop(context, false),
+                          child: Text(tr('Done', 'Listo')))
+                    else if (_sameSocks() && _allSending)
+                      OutlinedButton(
+                          onPressed: () => _skipCalibration(slot),
+                          child: Text(tr(
+                              'Continue anyway', 'Continuar de todos modos'))),
+                ],
               ] else ...[
                 _calibrationStep(
                     Icons.airline_seat_recline_normal_rounded,
@@ -655,6 +916,14 @@ class _SockTrial {
   bool _magneticClipped = false;
   bool accelerationClipped = false;
   int _magneticNonzero = 0;
+  final _magMin = List<double>.filled(3, double.infinity);
+  final _magMax = List<double>.filled(3, double.negativeInfinity);
+
+  String get diagnosticSummary => 'samples=$samples, missed=$_missed, '
+      'walkPassed=$walkPassed, magneticClipped=$_magneticClipped, '
+      'magneticNonzero=$_magneticNonzero, '
+      'magMin=${samples == 0 ? 'n/a' : _magMin}, '
+      'magMax=${samples == 0 ? 'n/a' : _magMax}';
   final _motionWindow = <List<double>>[];
   final _recentReadings = <List<double>>[];
 
@@ -663,6 +932,14 @@ class _SockTrial {
       _hasStepResponse &&
       !accelerationClipped &&
       !unstableConnection;
+  List<String> get qualityWarnings => [
+        if (samples == 0) 'no_samples',
+        if (!_hasStepResponse) 'no_step_response',
+        if (accelerationClipped) 'acceleration_clipped',
+        if (unstableConnection) 'packet_loss',
+        if (_magneticClipped) 'magnetic_clipped',
+        if (samples > 0 && _magneticNonzero == 0) 'magnetic_zero',
+      ];
   bool get hasMagneticIssue =>
       _magneticClipped || (samples > 0 && _magneticNonzero == 0);
 
@@ -696,6 +973,12 @@ class _SockTrial {
     // The Core 1 SDKs scale the signed 10-bit readings before sending them to Dart.
     final scale = 0.009344 * magRange / 4;
     final mag = v.skip(6);
+    if (kDebugMode) {
+      for (var axis = 0; axis < 3; axis++) {
+        _magMin[axis] = math.min(_magMin[axis], v[axis + 6]);
+        _magMax[axis] = math.max(_magMax[axis], v[axis + 6]);
+      }
+    }
     if (mag.any((axis) => axis != 0)) _magneticNonzero++;
     _magneticClipped |= scale > 0 &&
         mag.any((axis) => axis >= 510.5 * scale || axis <= -511.5 * scale);
@@ -742,10 +1025,12 @@ class _SockTrial {
 }
 
 class _TrialMark extends StatelessWidget {
-  const _TrialMark({required this.icon, required this.color});
+  const _TrialMark(
+      {required this.icon, required this.color, this.warning = false});
 
   final IconData icon;
   final Color color;
+  final bool warning;
 
   @override
   Widget build(BuildContext context) => TweenAnimationBuilder<double>(
@@ -757,10 +1042,37 @@ class _TrialMark extends StatelessWidget {
         tween: Tween(begin: .65, end: 1),
         builder: (context, scale, child) =>
             Transform.scale(scale: scale, child: child),
-        child: CircleAvatar(
-          radius: 68,
-          backgroundColor: color.withValues(alpha: .12),
-          child: Icon(icon, size: 79, color: color),
+        child: Stack(
+          clipBehavior: Clip.none,
+          children: [
+            CircleAvatar(
+              radius: 68,
+              backgroundColor: color.withValues(alpha: .12),
+              child: Icon(icon, size: 79, color: color),
+            ),
+            if (warning)
+              Positioned(
+                top: 0,
+                right: 0,
+                child: Tooltip(
+                  message: Localizations.localeOf(context).languageCode == 'es'
+                      ? 'Calibración con aviso'
+                      : 'Calibration warning',
+                  child: Container(
+                    width: 36,
+                    height: 36,
+                    decoration: BoxDecoration(
+                      color: const Color(0xffffc34d),
+                      shape: BoxShape.circle,
+                      border:
+                          Border.all(color: const Color(0xfff2f6fc), width: 3),
+                    ),
+                    child: const Icon(Icons.priority_high_rounded,
+                        size: 23, color: Color(0xff604000)),
+                  ),
+                ),
+              ),
+          ],
         ),
       );
 }

@@ -78,6 +78,10 @@ public class SensoriaHandler implements SADeviceInterface {
     private LocationCallback locationCallback;
     private boolean closing;
     private boolean recording;
+    private java.util.List<String> recordingQualityWarnings = java.util.Collections.emptyList();
+    private int recordingFailedTrials;
+    private int recordingFailedCalibrations;
+    private final Map<String, Object> recordingCalibrationMetadata = new HashMap<>();
     private long recordingStartedAt;
     private long trialStartedAt;
 
@@ -155,8 +159,15 @@ public class SensoriaHandler implements SADeviceInterface {
     // All connection state is owned by the main thread. SDK command reads
     // can wait for a Bluetooth response, so they run on a worker.
     private final Handler main = new Handler(Looper.getMainLooper());
-    private final java.util.concurrent.ExecutorService commands =
-            java.util.concurrent.Executors.newFixedThreadPool(2);
+    // One FIFO per slot: configure, capture, calibration and cleanup cannot race.
+    private final java.util.concurrent.ExecutorService[] commands = {
+            java.util.concurrent.Executors.newSingleThreadExecutor(),
+            java.util.concurrent.Executors.newSingleThreadExecutor()
+    };
+
+    private void command(Attempt attempt, Runnable work) {
+        commands[attempt.index - 1].execute(work);
+    }
     private final Map<String, Candidate> candidates = new HashMap<>();
     private final Attempt[] slots = new Attempt[2];
     private final SACore[] cores = new SACore[2];
@@ -186,6 +197,7 @@ public class SensoriaHandler implements SADeviceInterface {
         Phase phase = Phase.WAITING;
         boolean streamStarted;
         volatile boolean streamRequested;
+        volatile boolean streamFaulted;
         volatile long streamGeneration;
         boolean batteryStarted;
         boolean freshScan;
@@ -211,7 +223,7 @@ public class SensoriaHandler implements SADeviceInterface {
     }
 
     public void enqueueScanAndConnectRequest(int index, short accelerometer, short gyroscope, short magnetometer, short[] sampling) {
-        if (slots[index - 1] != null) return;
+        if (closing || slots[index - 1] != null) return;
         Attempt attempt = new Attempt(index, accelerometer, gyroscope, magnetometer, sampling);
         slots[index - 1] = attempt;
         try {
@@ -231,17 +243,17 @@ public class SensoriaHandler implements SADeviceInterface {
         }
     }
 
-    private boolean current(Attempt attempt) { return slots[attempt.index - 1] == attempt; }
+    private boolean current(Attempt attempt) { return !attempt.cancelled && slots[attempt.index - 1] == attempt; }
 
     private Attempt forCore(SACore core) {
-        for (Attempt attempt : slots) if (attempt != null && attempt.core == core) return attempt;
+        for (Attempt attempt : slots) if (attempt != null && !attempt.cancelled && attempt.core == core) return attempt;
         return null;
     }
 
     private void pumpScans() {
         if (scanner != null || closing) return;
         for (Attempt attempt : slots) {
-            if (attempt == null || attempt.phase != Phase.WAITING || !initialized[attempt.index - 1]) continue;
+            if (attempt == null || attempt.cancelled || attempt.phase != Phase.WAITING || !initialized[attempt.index - 1]) continue;
             if (!attempt.freshScan &&
                     slots[2 - attempt.index] != null && choose(attempt)) continue;
             scanner = attempt;
@@ -300,6 +312,7 @@ public class SensoriaHandler implements SADeviceInterface {
 
     private void connectionFailed(Attempt attempt) {
         if (!attempt.freshScan) {
+            if (attempt.target != null) candidates.remove(attempt.target.deviceMac);
             releaseLink(attempt);
             attempt.freshScan = true;
             attempt.phase = Phase.WAITING;
@@ -503,7 +516,7 @@ public class SensoriaHandler implements SADeviceInterface {
         Log.i(TAG, "Checking IMU ranges for slot " + attempt.index);
         SACore core = attempt.core;
         SASensoriaControlPointService control = attempt.control;
-        commands.execute(() -> {
+        command(attempt, () -> {
             try {
                 Short accelerometer = readSetting(attempt, control::readAccelerometerSamplingRange, true);
                 Short gyroscope = readSetting(attempt, control::readGyroscopeSamplingRange, true);
@@ -591,6 +604,8 @@ public class SensoriaHandler implements SADeviceInterface {
                 if (gyroHz != null) settings.put("gyroscopeHz", gyroHz.intValue());
                 if (magHz != null) settings.put("magnetometerHz", magHz.intValue());
                 ArrayList<Integer> offsets = readMagneticOffsets(control);
+                Log.i(TAG, "Initial magnetic offset readback for slot " + attempt.index + ": " + offsets
+                        + ", configured magnetometer range=" + attempt.magnetometer);
                 main.post(() -> {
                     if (!current(attempt) || attempt.core != core || attempt.phase != Phase.CHECKING) return;
                     attempt.verifiedSettings = settings;
@@ -639,22 +654,75 @@ public class SensoriaHandler implements SADeviceInterface {
     }
 
     private boolean isReady(Attempt attempt) {
-        return attempt.phase == Phase.READY || attempt.phase == Phase.STARTING ||
-                attempt.phase == Phase.STREAMING;
+        return !attempt.cancelled && (attempt.phase == Phase.READY || attempt.phase == Phase.STARTING ||
+                attempt.phase == Phase.STREAMING);
     }
 
     private boolean canCapture() {
-        if (!core1Connected && !core2Connected) return false;
+        if (closing || (!core1Connected && !core2Connected)) return false;
         for (Attempt attempt : slots) {
-            if (attempt != null && attempt.calibrationResult != null) return false;
+            if (attempt != null && (!isReady(attempt) || attempt.calibrationResult != null || attempt.streamFaulted)) return false;
         }
         return true;
     }
 
+    // Review tolerance only. Keep the actual configured measurement range unchanged.
+    static int offsetWarningThresholdMilligauss(int range) {
+        return range == 4 ? 4500 : range * 1000;
+    }
+
+    private boolean hasSuspectOffsets(Attempt attempt) {
+        return attempt.magneticOffsets != null && attempt.magneticOffsets.stream().anyMatch(value ->
+                Math.abs(value) >= offsetWarningThresholdMilligauss(attempt.magnetometer));
+    }
+
     public boolean setRecording(boolean enabled) {
+        return setRecording(enabled, 0, 0, java.util.Collections.emptyList());
+    }
+
+    public boolean setRecording(boolean enabled, int failedTrials, int failedCalibrations, java.util.List<String> warnings) {
+        boolean override = (failedTrials >= 3 || failedCalibrations >= 3) && warnings != null && !warnings.isEmpty();
         if (enabled && (collectingTrial || !canCapture())) return false;
+        if (enabled && !override) {
+            java.util.Set<String> expectedWarnings = new java.util.HashSet<>();
+            for (Attempt attempt : slots) {
+                if (attempt != null && isReady(attempt) && hasSuspectOffsets(attempt)) {
+                    if (!"successWithOffsetWarning".equals(attempt.calibrationOutcome)) {
+                        Log.w(TAG, "Recording blocked: suspect magnetometer offsets on slot " + attempt.index);
+                        return false;
+                    }
+                    expectedWarnings.add("slot" + attempt.index + ":magnetic_offsets_suspect");
+                }
+            }
+            // Only the offset-specific warnings from a passing Dart walking trial
+            // may proceed without the three-failure override.
+            if (failedTrials != 0 || failedCalibrations != 0 || !expectedWarnings.equals(new java.util.HashSet<>(
+                    warnings == null ? java.util.Collections.emptyList() : warnings))) return false;
+        }
         synchronized (bufferLock) {
-            if (enabled && !recording) recordingStartedAt = android.os.SystemClock.elapsedRealtimeNanos();
+            if (enabled && !recording) {
+                recordingStartedAt = android.os.SystemClock.elapsedRealtimeNanos();
+                recordingQualityWarnings = warnings == null ? java.util.Collections.emptyList() : new ArrayList<>(warnings);
+                recordingFailedTrials = override ? failedTrials : 0;
+                recordingFailedCalibrations = override ? failedCalibrations : 0;
+                // Snapshot offsets at recording start, including values within
+                // the review tolerance, for reproducible downstream analysis.
+                recordingCalibrationMetadata.clear();
+                for (Attempt attempt : slots) {
+                    if (attempt == null || !isReady(attempt)) continue;
+                    String prefix = attempt.index == 1 ? "RF-" : "LF-";
+                    recordingCalibrationMetadata.put(prefix + "MagnetometerRangeGauss",
+                            Integer.toString(attempt.magnetometer));
+                    recordingCalibrationMetadata.put(prefix + "MagneticOffsetWarningMilligauss",
+                            Integer.toString(offsetWarningThresholdMilligauss(attempt.magnetometer)));
+                    if (attempt.magneticOffsets != null) {
+                        JSONArray offsets = new JSONArray();
+                        for (Integer offset : attempt.magneticOffsets) offsets.put(offset.toString());
+                        recordingCalibrationMetadata.put(prefix + "MagneticOffsetsMilligauss", offsets);
+                    }
+                }
+                if (!recordingQualityWarnings.isEmpty()) Log.w(TAG, "Recording with quality warning: " + recordingQualityWarnings);
+            }
             recording = enabled;
             if (!enabled) flushBuffer();
         }
@@ -665,37 +733,41 @@ public class SensoriaHandler implements SADeviceInterface {
     // Configuration establishes the link. Measurements wait for an explicit
     // trial or recording request; returning from calibration also stays idle.
     private void prepareStreaming(Attempt attempt) {
-        try {
-            if (attempt.control != null) {
-                attempt.control.pause();
-                attempt.control.stop();
-                attempt.control = null;
+        command(attempt, () -> {
+            if (attempt.cancelled) return;
+            try {
+                if (attempt.control != null) {
+                    attempt.control.pause();
+                    attempt.control.stop();
+                    attempt.control = null;
+                }
+                if (attempt.battery != null && !attempt.batteryStarted) {
+                    attempt.batteryStarted = true; // release even if start fails partway
+                    attempt.battery.start(attempt.callbacks, context);
+                    attempt.battery.resume();
+                }
+                // Do not initialize the SDK streaming reader on an idle link.
+                // Its first start/resume is deferred until a trial or recording.
+                main.post(() -> {
+                    if (!current(attempt)) return;
+                    attempt.phase = Phase.READY;
+                    if (attempt.index == 1) {
+                        device1 = attempt.target;
+                        core1Connected = true;
+                    } else {
+                        device2 = attempt.target;
+                        core2Connected = true;
+                    }
+                    Log.i(TAG, "Settings verified; slot " + attempt.index + " connected, waiting for trial or recording");
+                    updateConnectionStatus(attempt.index, "connected", null);
+                    completeCalibration(attempt, attempt.calibrationOutcome);
+                    updateCapture();
+                });
+            } catch (Exception error) {
+                Log.w(TAG, "Sensoria stream could not be prepared", error);
+                main.post(() -> { if (current(attempt)) finish(attempt, "stream"); });
             }
-            if (attempt.battery != null && !attempt.batteryStarted) {
-                attempt.battery.start(attempt.callbacks, context);
-                attempt.batteryStarted = true;
-                attempt.battery.resume();
-            }
-            if (!attempt.streamStarted) {
-                attempt.streaming.start(attempt.callbacks, context);
-                attempt.streamStarted = true;
-            }
-            attempt.phase = Phase.READY;
-            if (attempt.index == 1) {
-                device1 = attempt.target;
-                core1Connected = true;
-            } else {
-                device2 = attempt.target;
-                core2Connected = true;
-            }
-            Log.i(TAG, "Settings verified; slot " + attempt.index + " connected, waiting for trial or recording");
-            updateConnectionStatus(attempt.index, "connected", null);
-            completeCalibration(attempt, attempt.calibrationOutcome);
-            updateCapture();
-        } catch (Exception error) {
-            Log.w(TAG, "Sensoria stream could not be prepared", error);
-            finish(attempt, "stream");
-        }
+        });
     }
 
     private void updateCapture() {
@@ -708,19 +780,25 @@ public class SensoriaHandler implements SADeviceInterface {
             Log.i(TAG, "Slot " + attempt.index + (enabled ? " starting measurements" : " paused; waiting"));
             // resume() can wait for the vendor's protocol initialization. Keep
             // it off the UI thread and serialize pause/resume in request order.
-            commands.execute(() -> {
-                if (attempt.cancelled) return;
+            command(attempt, () -> {
+                if (attempt.cancelled || attempt.streamFaulted) return;
                 try {
                     if (enabled) {
                         if (attempt.streamGeneration != generation || !attempt.streamRequested) return;
+                        if (!attempt.streamStarted) {
+                            attempt.streamStarted = true; // cleanup also handles a partial SDK start
+                            attempt.streaming.start(attempt.callbacks, context);
+                        }
+                        if (attempt.cancelled) return;
                         attempt.streaming.resume();
-                    } else {
+                    } else if (attempt.streamStarted) {
                         attempt.streaming.pause();
                     }
                 } catch (Exception error) {
+                    attempt.streamFaulted = true;
                     Log.w(TAG, "Cannot change Sensoria capture", error);
                     main.post(() -> {
-                        if (current(attempt) && attempt.streamGeneration == generation) finish(attempt, "stream");
+                        if (current(attempt)) finish(attempt, "stream");
                     });
                 }
             });
@@ -739,7 +817,7 @@ public class SensoriaHandler implements SADeviceInterface {
 
     public void calibrateMagnetometer(int index, MethodChannel.Result result) {
         Attempt attempt = slots[index - 1];
-        if (recording || attempt == null || !isReady(attempt) || collectingTrial ||
+        if (recording || attempt == null || attempt.cancelled || !isReady(attempt) || collectingTrial ||
                 attempt.calibrationResult != null) {
             result.success("unavailable");
             return;
@@ -748,31 +826,32 @@ public class SensoriaHandler implements SADeviceInterface {
         attempt.calibrationStarted = false;
         attempt.calibrationError = null;
         attempt.phase = Phase.CALIBRATING;
-        try {
-            // Pausing preserves the SDK's streaming listener for resume().
-            boolean wasStreaming = attempt.streamRequested;
-            attempt.streamRequested = false;
-            ++attempt.streamGeneration;
-            if (wasStreaming) attempt.streaming.pause();
-            // The SDK leaves the ready flag set after stop(). Use a fresh
-            // Control Point service and wait for its new Bluetooth connection.
-            attempt.control = new SASensoriaControlPointService(attempt.target.deviceMac);
-            attempt.control.start(attempt.callbacks, context);
-            attempt.control.resume();
-            main.postDelayed(() -> {
-                if (current(attempt) && attempt.calibrationResult == result) finish(attempt, "stream");
-            }, 75000);
-        } catch (Exception error) {
-            Log.w(TAG, "Cannot prepare Sensoria calibration", error);
-            finish(attempt, "stream");
-        }
+        attempt.calibrationOutcome = null;
+        attempt.streamRequested = false;
+        ++attempt.streamGeneration;
+        // A prior pause may still be queued. Start the control service on the
+        // same slot executor, so it cannot overlap capture or teardown.
+        command(attempt, () -> {
+            if (attempt.cancelled || attempt.streamFaulted) return;
+            try {
+                attempt.control = new SASensoriaControlPointService(attempt.target.deviceMac);
+                attempt.control.start(attempt.callbacks, context);
+                attempt.control.resume();
+            } catch (Exception error) {
+                Log.w(TAG, "Cannot prepare Sensoria calibration", error);
+                main.post(() -> { if (current(attempt)) finish(attempt, "stream"); });
+            }
+        });
+        main.postDelayed(() -> {
+            if (current(attempt) && attempt.calibrationResult == result) finish(attempt, "stream");
+        }, 75000);
     }
 
     private void runCalibration(Attempt attempt) {
         if (attempt.phase != Phase.CALIBRATING || attempt.calibrationStarted) return;
         attempt.calibrationStarted = true;
         SASensoriaControlPointService control = attempt.control;
-        commands.execute(() -> {
+        command(attempt, () -> {
             String outcome = "commandFailed";
             ArrayList<Integer> offsets = null;
             try {
@@ -781,9 +860,9 @@ public class SensoriaHandler implements SADeviceInterface {
                     if (offsets == null) {
                         outcome = "unavailable";
                     } else {
-                        int limit = attempt.magnetometer * 1000;
+                        int limit = offsetWarningThresholdMilligauss(attempt.magnetometer);
                         outcome = offsets.stream().anyMatch(value -> Math.abs(value) >= limit)
-                                ? "offsetsOutOfRange" : "success";
+                                ? "successWithOffsetWarning" : "success";
                     }
                 }
             } catch (RuntimeException error) {
@@ -793,7 +872,10 @@ public class SensoriaHandler implements SADeviceInterface {
             final ArrayList<Integer> readback = offsets;
             main.post(() -> {
                 if (!current(attempt) || attempt.phase != Phase.CALIBRATING) return;
+                // A failed readback must not erase a known suspect offset.
                 if (readback != null) attempt.magneticOffsets = readback;
+                Log.i(TAG, "Calibration offset readback for slot " + attempt.index + ": " + readback
+                        + ", configured magnetometer range=" + attempt.magnetometer);
                 attempt.calibrationOutcome = "commandFailed".equals(reply) &&
                         attempt.calibrationError == SAErrors.ERROR_MAGNETOMETER_CALIBRATION_FAILED
                         ? "retry" : reply;
@@ -812,22 +894,19 @@ public class SensoriaHandler implements SADeviceInterface {
 
     private void releaseLink(Attempt attempt) {
         attempt.callbacks = null;
-        if (attempt.target != null) candidates.remove(attempt.target.deviceMac);
         if (attempt.core == null) return;
-        try { attempt.core.stopScan(); } catch (RuntimeException error) { Log.w(TAG, "Scan cleanup", error); }
         if (attempt.streamStarted) {
             try { attempt.streaming.pause(); }
             catch (Exception error) { Log.w(TAG, "Stream pause", error); }
             try { attempt.streaming.stop(); }
             catch (RuntimeException error) { Log.w(TAG, "Stream cleanup", error); }
         }
-        try {
-            if (attempt.control != null) {
-                attempt.control.pause();
-                attempt.control.stop();
-            }
+        if (attempt.control != null) {
+            try { attempt.control.pause(); }
+            catch (RuntimeException error) { Log.w(TAG, "Control point pause", error); }
+            try { attempt.control.stop(); }
+            catch (RuntimeException error) { Log.w(TAG, "Control point cleanup", error); }
         }
-        catch (RuntimeException error) { Log.w(TAG, "Control point cleanup", error); }
         if (attempt.batteryStarted) {
             try { attempt.battery.pause(); }
             catch (Exception error) { Log.w(TAG, "Battery pause", error); }
@@ -848,8 +927,16 @@ public class SensoriaHandler implements SADeviceInterface {
         attempt.cancelled = true;
         WriteReceipt receipt = attempt.receipt;
         if (receipt != null) receipt.response.complete(false);
-        slots[attempt.index - 1] = null;
-        if (scanner == attempt) scanner = null;
+        if (scanner == attempt) {
+            scanner = null;
+            ++scanGeneration;
+            try { attempt.core.stopScan(); }
+            catch (RuntimeException error) { Log.w(TAG, "Scan cleanup", error); }
+        }
+        if (attempt.target != null) candidates.remove(attempt.target.deviceMac);
+        attempt.streamRequested = false;
+        ++attempt.streamGeneration;
+        Log.i(TAG, "Closing Sensoria slot " + attempt.index);
         synchronized (bufferLock) {
             flushBuffer();
             if (attempt.index == 1) {
@@ -865,10 +952,23 @@ public class SensoriaHandler implements SADeviceInterface {
                 trialSamples.clear();
             }
         }
-        releaseLink(attempt);
-        updateConnectionStatus(attempt.index, "disconnected", reason);
         completeCalibration(attempt, "unavailable");
-        pumpScans();
+        // Keep the slot reserved until every SDK client closes. A new Bluetooth
+        // attempt must never reuse a SACore while its previous link is closing.
+        command(attempt, () -> {
+            try { releaseLink(attempt); }
+            finally {
+                main.post(() -> {
+                    if (slots[attempt.index - 1] != attempt) return;
+                    slots[attempt.index - 1] = null;
+                    Log.i(TAG, "Sensoria slot " + attempt.index + " cleanup complete");
+                    if (!closing) {
+                        updateConnectionStatus(attempt.index, "disconnected", reason);
+                        pumpScans();
+                    }
+                });
+            }
+        });
     }
 
     public void disconnectDevice(int index) {
@@ -877,24 +977,28 @@ public class SensoriaHandler implements SADeviceInterface {
     }
 
     public void close() {
+        if (closing) return;
         closing = true;
         for (Attempt attempt : slots.clone()) if (attempt != null) finish(attempt, null);
-        for (SACore core : cores) {
-            try { if (core != null) core.dispose(); }
-            catch (RuntimeException error) { Log.w(TAG, "Sensoria SDK cleanup", error); }
+        for (int i = 0; i < cores.length; i++) {
+            SACore core = cores[i];
+            commands[i].execute(() -> {
+                try { if (core != null) core.dispose(); }
+                catch (RuntimeException error) { Log.w(TAG, "Sensoria SDK cleanup", error); }
+            });
+            commands[i].shutdown();
         }
-        commands.shutdownNow();
         if (locationCallback != null) fusedLocationClient.removeLocationUpdates(locationCallback);
     }
 
     public void readBatteryLevelForCore(int index, MethodChannel.Result result) {
         Attempt attempt = slots[index - 1];
-        if (attempt == null || attempt.battery == null) {
+        if (attempt == null || attempt.cancelled || !isReady(attempt) || attempt.battery == null) {
             result.error("SERVICE_NOT_AVAILABLE", "Battery service not available", null);
             return;
         }
         CSBatteryService battery = attempt.battery;
-        commands.execute(() -> {
+        command(attempt, () -> {
             int level;
             try { level = battery.readBatteryLevel(); }
             catch (RuntimeException error) { level = -1; }
@@ -1017,6 +1121,16 @@ public class SensoriaHandler implements SADeviceInterface {
             metadata.put("Lat", latitude);
             metadata.put("Long", longitude);
             metadata.put("AppVersion", appVersion);
+            if (!recordingQualityWarnings.isEmpty()) {
+                metadata.put("SensoriaQuality", (recordingFailedTrials >= 3 || recordingFailedCalibrations >= 3) ? "not_validated" : "offset_warning");
+                metadata.put("SensoriaFailedTrials", Integer.toString(recordingFailedTrials));
+                metadata.put("SensoriaFailedCalibrations", Integer.toString(recordingFailedCalibrations));
+                metadata.put("SensoriaQualityWarnings", new JSONArray(recordingQualityWarnings));
+            }
+
+            for (Map.Entry<String, Object> item : recordingCalibrationMetadata.entrySet()) {
+                metadata.put(item.getKey(), item.getValue());
+            }
 
             if (device1 != null) {
                 metadata.put("RF-DeviceMac", device1.deviceMac);

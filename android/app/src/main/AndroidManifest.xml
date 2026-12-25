@@ -24,7 +24,7 @@
 
 
     <application
-        android:label="HealthyWear"
+        android:label="${healthywearAppLabel}"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
 

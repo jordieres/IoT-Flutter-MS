@@ -1,6 +1,32 @@
 # HealthyWear release history
 
-## Current checkpoint after Google Play 3.0.1
+## 3.0.2 development candidate — pending physical-device validation
+
+- Fix an Android SDK deadlock when disconnecting a connected, idle Sensoria Core.
+- Fix trial-end disconnections caused by reading the SDK’s consumable STOP
+  acknowledgement twice; exercise the actual F20/J20 reader loop in host tests.
+- Initialize streaming only on capture; serialize per-Core SDK operations, and
+  close Bluetooth links off the Android UI thread before allowing reconnection.
+- Report completed magnetometer calibration separately from offset-quality warnings.
+  Show a green check with a small amber badge; allow recording with an
+  offset warning after successful firmware calibration and a passing, unclipped
+  walking trial. Preserve that warning in file metadata. After three completed failed
+  trials, an explicit user-confirmed override is available if every connected sock
+  returns samples; recordings are marked not validated with the failed checks in
+  the file header.
+- Count failed calibrations independently per sock and allow a confirmed
+  skip after three failures, recording separate calibration-failure metadata.
+  Recheck live sensor readings for five seconds after calibration rather
+  than repeating a previously passed walking trial. Run the check on the
+  calibration result screen after Start; begin recording automatically if it passes.
+- Increase the offset review threshold for the ±4 G profile to 4.5 G; retain
+  the hardware range and actual sample clipping limits. Snapshot the original
+  offsets, range and warning threshold in the recording header.
+- Keep the study magnetometer range unchanged. Add optional side-by-side Android
+  diagnostic build (`ORG_GRADLE_PROJECT_healthywearDiagnostic=true`).
+  Diagnostic recordings remain local and clinical event submissions are disabled.
+
+## Previous checkpoint after Google Play 3.0.1
 
 Google Play version **3.0.1** is the last upload reported by the maintainer. The
 working package declares `3.0.1+30`. This checkpoint includes later fixes; it is

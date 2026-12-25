@@ -64,6 +64,7 @@ final class SensoriaHandler: NSObject, CBCentralManagerDelegate, CBPeripheralDel
 
     func start(ranges: [Int], rates: [Int], period: Int) {
         guard phase == .idle else { return }
+        calibrationOutcome = "unavailable"
         targets = ranges
         targetRates = rates
         targetPeriod = period
@@ -82,6 +83,33 @@ final class SensoriaHandler: NSObject, CBCentralManagerDelegate, CBPeripheralDel
     var isStreaming: Bool { phase == .streaming && streamRequested }
     var isCollectingTrial: Bool { collectingTrial }
     var isCalibrating: Bool { calibrationCompletion != nil }
+    // Review tolerance only; the verified hardware range is not modified.
+    static func offsetWarningThresholdMilligauss(_ range: Int) -> Int {
+        range == 4 ? 4500 : range * 1000
+    }
+
+    var hasSuspectMagneticOffsets: Bool {
+        guard let range = ranges.last, let offsets = magneticOffsets else { return false }
+        return offsets.contains { abs($0) >= Self.offsetWarningThresholdMilligauss(range) }
+    }
+    var offsetWarningAfterCalibration: String? {
+        guard isReady, hasSuspectMagneticOffsets,
+              calibrationOutcome == "offsetsOutOfRange" else { return nil }
+        return "slot\(index):magnetic_offsets_suspect"
+    }
+
+    var recordingCalibrationMetadata: [String: Any] {
+        guard isReady, let range = ranges.last else { return [:] }
+        let prefix = index == 1 ? "RF-" : "LF-"
+        var metadata: [String: Any] = [
+            prefix + "MagnetometerRangeGauss": String(range),
+            prefix + "MagneticOffsetWarningMilligauss": String(Self.offsetWarningThresholdMilligauss(range))
+        ]
+        if let offsets = magneticOffsets {
+            metadata[prefix + "MagneticOffsetsMilligauss"] = offsets.map { String($0) }
+        }
+        return metadata
+    }
 
     func getBatteryLevel() -> UInt8 { lastBatteryLevel }
     func disconnect() { finish(nil) }
@@ -131,7 +159,7 @@ final class SensoriaHandler: NSObject, CBCentralManagerDelegate, CBPeripheralDel
                     restoreAfterCalibration("unavailable")
                     return
                 }
-                restoreAfterCalibration(offsets.contains { abs($0) >= range * 1000 } ? "offsetsOutOfRange" : "success")
+                restoreAfterCalibration(offsets.contains { abs($0) >= Self.offsetWarningThresholdMilligauss(range) } ? "offsetsOutOfRange" : "success")
             } else if [0x09, 0x15].contains(bytes[2]) {
                 restoreAfterCalibration("unavailable")
             }

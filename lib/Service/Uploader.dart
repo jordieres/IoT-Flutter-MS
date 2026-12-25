@@ -8,6 +8,7 @@ import 'package:http/http.dart' as http;
 import 'package:path_provider/path_provider.dart';
 import 'package:http_parser/http_parser.dart';
 import 'package:shared_preferences/shared_preferences.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 class Uploader {
   static late final String serverUrl;
@@ -39,7 +40,14 @@ class Uploader {
   //   }
   // }
 
+  // Check the installed application ID, not a caller-supplied build flag.
+  // This also protects uploads invoked by the background isolate.
+  static Future<bool> isDiagnosticBuild() async => Platform.isAndroid &&
+      (await PackageInfo.fromPlatform()).packageName ==
+          'com.upm.healthywear.diagnostic';
+
   static Future<void> startUploading() async {
+    if (await isDiagnosticBuild()) return;
     Directory? directory;
     if (Platform.isAndroid) {
       directory = await getExternalStorageDirectory();
@@ -67,6 +75,7 @@ class Uploader {
 
   static Future<void> uploadFile(File file) async {
     try {
+      if (await isDiagnosticBuild()) return;
       var uri = Uri.parse(serverUrl);
       var request = http.MultipartRequest('POST', uri)
         ..headers['X-Original-Filename'] = file.path.split('/').last
